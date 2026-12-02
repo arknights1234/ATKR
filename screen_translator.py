@@ -21,7 +21,8 @@ import cv2
 import numpy as np
 
 from app_paths import active_runtime_dictionary_path, runtime_dictionary_path, translation_cache_path
-from deepl_translate import GLOSSARY_NAME_PREFIX, find_glossary_id, prepare_connection, translate
+from deepl_translate import prepare_connection, translate
+from glossary_sync import sync_account_glossary
 from localization_text import EDGE_SYMBOLS, OCR_NARROW_FORMS, PLACEHOLDER_RE, fill_numbers, fix_bracketed_names, fold_text, loose_key, normalize_text
 from net import https_context
 from window_finder import (
@@ -219,7 +220,9 @@ def load_translation_cache() -> dict[str, str]:
 
 
 TRANSLATION_CACHE = load_translation_cache()
-GLOSSARY_IDS: dict[str, str | None] = {}
+# (API key, active dictionary) -> (glossary id, name), or None to protect terms with tags instead.
+GLOSSARY_IDS: dict[tuple[str, str], tuple[str, str] | None] = {}
+GLOSSARY_SYNC_LOCK = threading.Lock()
 
 
 RUNTIME_LOOKUP_LOCAL = threading.local()
@@ -497,15 +500,40 @@ def client_rect_on_screen(hwnd: wintypes.HWND) -> tuple[int, int, int, int] | No
     return origin.x, origin.y, client.right - client.left, client.bottom - client.top
 
 
-def account_glossary_id(auth_key: str) -> str | None:
-    """The account's glossary, looked up once. A failed lookup is retried on the next translation."""
-    if auth_key not in GLOSSARY_IDS:
-        try:
-            GLOSSARY_IDS[auth_key] = find_glossary_id(auth_key, GLOSSARY_NAME_PREFIX, "ZH", "KO")
-        except (OSError, ValueError) as error:
-            print(f"DeepL 용어집 확인 실패: {error}", flush=True)
-            return None
-    return GLOSSARY_IDS[auth_key]
+def account_glossary(auth_key: str, wait: bool = True) -> tuple[str, str] | None:
+    """(glossary id, name) for the active dictionary, checked once per dictionary.
+
+    An account with an app glossary gets the dictionary's version uploaded when it differs.
+    With wait=False a check already running elsewhere is not waited for; that translation
+    protects terms with tags instead. A failed lookup is retried on the next translation; a
+    failed upload is not retried until the dictionary changes or the overlay restarts.
+    """
+    runtime_path = active_runtime_dictionary_path()
+    key = (auth_key, str(runtime_path))
+    if key in GLOSSARY_IDS:
+        return GLOSSARY_IDS[key]
+    if not GLOSSARY_SYNC_LOCK.acquire(blocking=wait):
+        return None
+    try:
+        if key not in GLOSSARY_IDS:
+            try:
+                glossary, message = sync_account_glossary(auth_key, runtime_path, create_when_absent=False)
+                print(f"DeepL 용어집: {message}", flush=True)
+            except (OSError, ValueError) as error:
+                print(f"DeepL 용어집 확인 실패: {error}", flush=True)
+                return None
+            except RuntimeError as error:
+                print(f"DeepL 용어집 갱신 실패, 용어집 없이 번역합니다: {error}", flush=True)
+                glossary = None
+            GLOSSARY_IDS[key] = glossary
+        return GLOSSARY_IDS[key]
+    finally:
+        GLOSSARY_SYNC_LOCK.release()
+
+
+def forget_account_glossary(auth_key: str) -> None:
+    for key in [key for key in GLOSSARY_IDS if key[0] == auth_key]:
+        GLOSSARY_IDS.pop(key, None)
 
 
 def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None) -> tuple[Image.Image, list[dict]]:
@@ -537,6 +565,7 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
     request_cache_keys: list[str] = []
     dictionary_hits = cache_hits = protected_term_count = 0
     glossary_id = None
+    glossary_name = ""
     glossary_checked = False
     for index, detection in enumerate(detections):
         source_text = detection["text"]
@@ -550,9 +579,11 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
             dictionary_hits += 1
             continue
         if auth_key and not glossary_checked:
-            glossary_id = account_glossary_id(auth_key)
+            glossary = account_glossary(auth_key, wait=False)
+            glossary_id, glossary_name = glossary if glossary else (None, "")
             glossary_checked = True
-        cache_key = (GLOSSARY_CACHE_KEY_PREFIX if glossary_id else CACHE_KEY_PREFIX) + source_text
+        # A glossary's translations stay valid only for that glossary's content.
+        cache_key = (f"{GLOSSARY_CACHE_KEY_PREFIX}{glossary_name}:" if glossary_id else CACHE_KEY_PREFIX) + source_text
         if cache_key in TRANSLATION_CACHE:
             detection["translation"] = fix_bracketed_names(source_text, TRANSLATION_CACHE[cache_key], runtime_dictionary_lookup)
             detection["translation_source"] = "cache"
@@ -577,7 +608,7 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
                     )
                 except RuntimeError as error:
                     print(f"DeepL 용어집 사용 실패, 용어집 없이 다시 시도합니다: {error}", flush=True)
-                    GLOSSARY_IDS.pop(auth_key, None)
+                    forget_account_glossary(auth_key)
                     glossary_id = None
                     texts = [str(detections[index]["text"]) for index in translate_indexes]
                     request_texts = [protect_official_terms(text)[0] for text in texts]
@@ -1395,11 +1426,15 @@ class ScreenTranslator:
             print(f"OCR 미리 준비 실패: {error}", flush=True)
 
     def _prepare_deepl(self) -> None:
-        """Spare the first DeepL request its setup. A failed lookup is retried when one runs."""
+        """Spare the first DeepL request its setup. A failed lookup is retried when one runs.
+
+        Bringing the account glossary up to date can take a while, so it runs on its own thread
+        and translations made meanwhile protect terms with tags.
+        """
         https_context()
         auth_key = os.environ.get("DEEPL_AUTH_KEY", "").strip()
         if auth_key:
-            account_glossary_id(auth_key)
+            threading.Thread(target=account_glossary, args=(auth_key,), daemon=True).start()
 
     def _translation_worker_loop(self) -> None:
         self._prepare_ocr()

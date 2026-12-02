@@ -189,7 +189,7 @@
                     style="@style/Hint"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="사전에 없는 문구의 용어를 공식 표기로 맞춥니다 (계정당 한 번 등록)" />
+                    android:text="사전에 없는 문구의 용어를 공식 표기로 맞춥니다 (한 번 등록하면 사전 업데이트 때 자동 갱신)" />
             </LinearLayout>
 
             <Button

@@ -27,8 +27,9 @@ def _load_tkinter() -> None:
     messagebox = messagebox_module
     ttk = ttk_module
 
-from app_paths import APP_VERSION, glossary_path, icon_path, install_dir, overlay_log_path
+from app_paths import APP_VERSION, active_runtime_dictionary_path, glossary_path, icon_path, install_dir, overlay_log_path
 from deepl_translate import GLOSSARY_NAME_PREFIX, create_glossary, delete_glossary, list_glossaries
+from glossary_sync import read_runtime_glossary, sync_account_glossary
 from dictionary_updater import (
     PUBLIC_DICTIONARY_REPO, dictionary_update_available, latest_release, update_dictionary, version_newer,
 )
@@ -105,7 +106,16 @@ def read_glossary(path: Path) -> list[tuple[str, str]]:
 
 
 def upload_glossary(auth_key: str) -> str:
-    """Put the bundled glossary on the key's DeepL account, replacing older app glossaries."""
+    """Put the dictionary's glossary on the key's DeepL account, replacing older app glossaries.
+
+    A dictionary made before it carried a glossary falls back to the file bundled with the app.
+    """
+    if read_runtime_glossary(active_runtime_dictionary_path()) is not None:
+        try:
+            _glossary, message = sync_account_glossary(auth_key, active_runtime_dictionary_path(), create_when_absent=True)
+        except OSError as error:
+            raise RuntimeError(f"계정의 용어집을 확인하지 못했습니다: {error}") from error
+        return message
     path = glossary_path()
     name = path.stem.removeprefix("glossary_")
     entries = read_glossary(path)
@@ -253,7 +263,7 @@ class TranslatorGui:
         glossary_text = ttk.Frame(glossary_row)
         glossary_text.pack(side="left", fill="x", expand=True)
         ttk.Label(glossary_text, text="DeepL 용어집", style="Field.TLabel").pack(anchor="w")
-        ttk.Label(glossary_text, text="사전에 없는 문구의 용어를 공식 표기로 맞춥니다 (계정당 한 번 등록)", style="Hint.TLabel", wraplength=400).pack(anchor="w")
+        ttk.Label(glossary_text, text="사전에 없는 문구의 용어를 공식 표기로 맞춥니다 (한 번 등록하면 사전 업데이트 때 자동 갱신)", style="Hint.TLabel", wraplength=400).pack(anchor="w")
         self.glossary_button = ttk.Button(glossary_row, text="용어집 등록", command=self.upload_glossary)
         self.glossary_button.pack(side="right")
 
@@ -427,6 +437,7 @@ class TranslatorGui:
             "DeepL 용어집 등록",
             "이 API 키의 DeepL 계정에 명일방주 용어집(중국어→한국어)을 등록합니다.\n"
             f"이름이 {GLOSSARY_NAME_PREFIX}로 시작하는 이전 용어집은 새 용어집으로 바꿉니다.\n"
+            "이후 사전이 업데이트되면 번역 시작 시 용어집도 자동으로 새 버전으로 바뀝니다.\n"
             "용어집 등록은 번역 사용량에 포함되지 않습니다.",
             parent=self.root,
         ):

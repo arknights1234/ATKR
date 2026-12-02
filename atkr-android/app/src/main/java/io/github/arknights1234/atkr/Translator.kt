@@ -18,6 +18,7 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
     private val cacheFile = File(context.filesDir, "deepl_translation_cache.json")
     private val cache: JSONObject = runCatching { JSONObject(cacheFile.readText()) }.getOrDefault(JSONObject())
     private var glossaryId: String? = null
+    private var glossaryName = ""
     private var glossaryChecked = false
     private val terms by lazy { dictionary.terms() }
     private val longestTerm by lazy { terms.keys.maxOfOrNull { it.length } ?: 0 }
@@ -56,22 +57,28 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
         return Counts(dictionaryHits, cacheHits, if (apiKey == null) 0 else pending.size)
     }
 
-    private fun cacheKey(text: String, withGlossary: Boolean) = (if (withGlossary) "\u0001v3:" else "\u0001v2:") + text
+    /** A glossary's translations stay valid only for that glossary's content. */
+    private fun cacheKey(text: String, withGlossary: Boolean) = (if (withGlossary) "\u0001v3:$glossaryName:" else "\u0001v2:") + text
 
-    /** Glossaries belong to one DeepL account, so it is found by name on this key's account. */
+    /**
+     * The account glossary for this dictionary. An account with an app glossary gets the
+     * dictionary's version uploaded when it differs; a failed upload is not retried for this
+     * dictionary, and terms are protected with tags instead. A failed lookup is retried next time.
+     */
     private fun lookUpGlossary(apiKey: String) {
-        runCatching {
-            val glossaries = JSONObject(call(apiKey, "/v2/glossaries", null)).getJSONArray("glossaries")
-            var newest: JSONObject? = null
-            for (index in 0 until glossaries.length()) {
-                val item = glossaries.getJSONObject(index)
-                val usable = item.optString("name").startsWith(GLOSSARY_NAME_PREFIX) && item.optBoolean("ready") &&
-                    item.optString("source_lang").equals("ZH", true) && item.optString("target_lang").equals("KO", true)
-                if (usable && (newest == null || item.optString("creation_time") > newest.optString("creation_time"))) newest = item
-            }
-            glossaryId = newest?.getString("glossary_id")
+        try {
+            val (found, message) = GlossaryUploader.sync(apiKey, dictionary.glossary(), createWhenAbsent = false)
+            glossaryId = found?.first
+            glossaryName = found?.second.orEmpty()
             glossaryChecked = true
-        }.onFailure { Log.w(TAG, "용어집 확인 실패: $it") }
+            Log.i(TAG, "용어집: $message")
+        } catch (error: GlossaryUploader.UploadFailed) {
+            Log.w(TAG, "용어집 갱신 실패, 용어집 없이 번역: $error")
+            glossaryId = null
+            glossaryChecked = true
+        } catch (error: Exception) {
+            Log.w(TAG, "용어집 확인 실패: $error")
+        }
     }
 
     private fun requestDeepL(pending: List<Detection>, apiKey: String) {
@@ -160,7 +167,6 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
     private companion object {
         const val TAG = "Translator"
         const val TIMEOUT_MS = 20000
-        const val GLOSSARY_NAME_PREFIX = GlossaryUploader.NAME_PREFIX
         const val DEEPL_CONTEXT = "명일방주(Arknights) 모바일 게임의 UI 문구와 대사. 作战은 작전, 干员은 오퍼레이터, 代理指挥는 대리 지휘."
     }
 }

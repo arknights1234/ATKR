@@ -7,39 +7,82 @@ import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
 
-/** Puts the bundled glossary on the key's DeepL account, like upload_glossary in translator_app.py. */
+/** (glossary name, entries in priority order). */
+typealias GlossarySpec = Pair<String, List<Pair<String, String>>>
+
+/**
+ * Keeps the DeepL account glossary in step with the runtime dictionary, like glossary_sync.py.
+ *
+ * The dictionary carries the glossary (table deepl_glossary, name in metadata). An account that
+ * already holds an app glossary gets the new one when the dictionary's glossary name changes.
+ */
 object GlossaryUploader {
     const val NAME_PREFIX = "arknights_glossary"
     const val ASSET = "glossary_arknights_glossary_v3.csv"
     private const val LOOKUP_TIMEOUT_MS = 8000
     private const val UPLOAD_TIMEOUT_MS = 60000
 
-    /** Message for the screen; throws IOException when the upload fails. */
+    /** The upload itself failed, as opposed to reading the account. */
+    class UploadFailed(cause: Throwable) : IOException(cause.message, cause)
+
+    /** Method, path, body, timeout -> response text, in place of the real DeepL API. For tests. */
+    internal var fakeApi: ((String, String, JSONObject?, Int) -> String)? = null
+
+    /** The button: puts the dictionary's glossary on the account, or the bundled file for an older dictionary. */
     fun upload(context: Context, apiKey: String): String {
-        val name = ASSET.removePrefix("glossary_").removeSuffix(".csv")
+        val wanted = Dictionary.open(context).use { it.glossary() } ?: bundled(context)
+        return sync(apiKey, wanted, createWhenAbsent = true).second
+    }
+
+    private fun bundled(context: Context): GlossarySpec {
         val entries = context.assets.open(ASSET).reader(Charsets.UTF_8).use { readGlossary(it) }
         if (entries.isEmpty()) throw IOException("용어집 파일이 비어 있습니다")
-        val existing = JSONObject(call(apiKey, "GET", "/v2/glossaries", null, LOOKUP_TIMEOUT_MS)).getJSONArray("glossaries")
+        return ASSET.removePrefix("glossary_").removeSuffix(".csv") to entries
+    }
+
+    /**
+     * ((glossary id, name) to translate with, or null, message).
+     *
+     * Without an app glossary on the account nothing is uploaded unless createWhenAbsent. With
+     * wanted == null (an older dictionary) the account's newest app glossary is used as before.
+     * A new glossary replaces the old ones only after it exists. Throws IOException when the
+     * account cannot be read and UploadFailed when the upload fails.
+     */
+    fun sync(apiKey: String, wanted: GlossarySpec?, createWhenAbsent: Boolean): Pair<Pair<String, String>?, String> {
+        val call = fakeApi ?: { method: String, path: String, body: JSONObject?, timeout: Int -> request(apiKey, method, path, body, timeout) }
+        val existing = JSONObject(call("GET", "/v2/glossaries", null, LOOKUP_TIMEOUT_MS)).getJSONArray("glossaries")
             .let { list -> (0 until list.length()).map { list.getJSONObject(it) } }
             .filter {
                 it.optString("name").startsWith(NAME_PREFIX) &&
                     it.optString("source_lang").equals("ZH", true) && it.optString("target_lang").equals("KO", true)
             }
-        if (existing.any { it.optString("name") == name && it.optBoolean("ready") && it.optInt("entry_count") == entries.size }) {
-            return "이미 등록되어 있습니다: $name (용어 ${"%,d".format(entries.size)}개)"
+        val ready = existing.filter { it.optBoolean("ready") }
+        if (wanted == null) {
+            val newest = ready.maxByOrNull { it.optString("creation_time") } ?: return null to "계정에 앱 용어집이 없습니다"
+            return (newest.getString("glossary_id") to newest.optString("name")) to "계정 용어집 사용: ${newest.optString("name")}"
         }
+        val (name, entries) = wanted
+        ready.filter { it.optString("name") == name }.maxByOrNull { it.optString("creation_time") }?.let {
+            return (it.getString("glossary_id") to name) to "이미 등록되어 있습니다: $name (용어 ${"%,d".format(entries.size)}개)"
+        }
+        if (existing.isEmpty() && !createWhenAbsent) return null to "계정에 앱 용어집이 없습니다"
         val body = JSONObject()
             .put("name", name)
             .put("source_lang", "zh")
             .put("target_lang", "ko")
             .put("entries", entries.joinToString("\n") { "${it.first}\t${it.second}" })
             .put("entries_format", "tsv")
-        val created = JSONObject(call(apiKey, "POST", "/v2/glossaries", body, UPLOAD_TIMEOUT_MS))
+        val created = try {
+            JSONObject(call("POST", "/v2/glossaries", body, UPLOAD_TIMEOUT_MS))
+        } catch (error: IOException) {
+            throw UploadFailed(error)
+        }
         // Only after the new glossary exists, so a failed upload leaves the old one in use.
-        val failed = existing.count { runCatching { call(apiKey, "DELETE", "/v2/glossaries/${it.getString("glossary_id")}", null, LOOKUP_TIMEOUT_MS) }.isFailure }
+        val failed = existing.count { runCatching { call("DELETE", "/v2/glossaries/${it.getString("glossary_id")}", null, LOOKUP_TIMEOUT_MS) }.isFailure }
         val count = created.optInt("entry_count", entries.size)
-        return "용어집 등록 완료: $name (용어 ${"%,d".format(count)}개)" +
+        val message = "용어집 등록 완료: $name (용어 ${"%,d".format(count)}개)" +
             if (failed > 0) ". 이전 용어집 ${failed}개는 지우지 못했지만, 새 용어집이 사용됩니다." else ""
+        return (created.getString("glossary_id") to name) to message
     }
 
     /** (source, target) pairs from DeepL's CSV format: source, target, source language, target language. */
@@ -88,7 +131,7 @@ object GlossaryUploader {
         return rows
     }
 
-    private fun call(apiKey: String, method: String, path: String, body: JSONObject?, timeoutMs: Int): String {
+    private fun request(apiKey: String, method: String, path: String, body: JSONObject?, timeoutMs: Int): String {
         val host = if (apiKey.endsWith(":fx")) "api-free.deepl.com" else "api.deepl.com"
         val connection = URL("https://$host$path").openConnection() as HttpURLConnection
         try {

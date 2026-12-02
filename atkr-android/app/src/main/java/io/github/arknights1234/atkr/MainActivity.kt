@@ -126,6 +126,7 @@ class MainActivity : Activity() {
             .setMessage(
                 "이 API 키의 DeepL 계정에 명일방주 용어집(중국어→한국어)을 등록합니다.\n" +
                     "이름이 ${GlossaryUploader.NAME_PREFIX}로 시작하는 이전 용어집은 새 용어집으로 바꿉니다.\n" +
+                    "이후 사전이 업데이트되면 번역할 때 용어집도 자동으로 새 버전으로 바뀝니다.\n" +
                     "용어집 등록은 번역 사용량에 포함되지 않습니다."
             )
             .setPositiveButton("등록") { _, _ -> uploadGlossary(apiKey) }

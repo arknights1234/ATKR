@@ -8,7 +8,7 @@ import sys
 
 
 # Matches the GitHub release tag (v1.3.1) and the Android versionName; raise both together.
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 
 
 def install_dir() -> Path:
