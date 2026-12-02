@@ -2,7 +2,6 @@ package io.github.arknights1234.atkr
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteException
 import io.github.arknights1234.atkr.core.DictionaryStore
 import java.io.File
 
@@ -29,15 +28,6 @@ class Dictionary private constructor(private val database: SQLiteDatabase) : Dic
         rows("SELECT source_zh,translation_ko FROM lookup WHERE source_zh>=? AND source_zh<? LIMIT $limit", prefix, prefix + "􏿿")
 
     fun terms(): Map<String, String> = rows("SELECT source_zh,translation_ko FROM terms").toMap()
-
-    /** The DeepL glossary this dictionary carries, or null for a dictionary made before it carried one. */
-    fun glossary(): GlossarySpec? = try {
-        val name = rows("SELECT value FROM metadata WHERE key='deepl_glossary_name'").firstOrNull()?.first
-        val entries = if (name == null) emptyList() else rows("SELECT source_zh,translation_ko FROM deepl_glossary ORDER BY position")
-        if (name == null || entries.isEmpty()) null else name to entries
-    } catch (error: SQLiteException) {
-        null
-    }
 
     override fun close() = database.close()
 

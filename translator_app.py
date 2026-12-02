@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import ctypes
 import os
 from pathlib import Path
@@ -27,9 +26,7 @@ def _load_tkinter() -> None:
     messagebox = messagebox_module
     ttk = ttk_module
 
-from app_paths import APP_VERSION, active_runtime_dictionary_path, glossary_path, icon_path, install_dir, overlay_log_path
-from deepl_translate import GLOSSARY_NAME_PREFIX, create_glossary, delete_glossary, list_glossaries
-from glossary_sync import read_runtime_glossary, sync_account_glossary
+from app_paths import APP_VERSION, icon_path, install_dir, overlay_log_path
 from dictionary_updater import (
     PUBLIC_DICTIONARY_REPO, dictionary_update_available, latest_release, update_dictionary, version_newer,
 )
@@ -91,57 +88,6 @@ def _set_window_icon(root) -> None:
         pass
 
 
-def read_glossary(path: Path) -> list[tuple[str, str]]:
-    """(source, target) pairs from DeepL's CSV format: source, target, source language, target language."""
-    entries: dict[str, str] = {}
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        for row in csv.reader(handle):
-            if len(row) < 2:
-                continue
-            # TSV upload cannot carry tabs or line breaks inside a term.
-            source, target = (" ".join(cell.split()) for cell in row[:2])
-            if source and target:
-                entries.setdefault(source, target)
-    return list(entries.items())
-
-
-def upload_glossary(auth_key: str) -> str:
-    """Put the dictionary's glossary on the key's DeepL account, replacing older app glossaries.
-
-    A dictionary made before it carried a glossary falls back to the file bundled with the app.
-    """
-    if read_runtime_glossary(active_runtime_dictionary_path()) is not None:
-        try:
-            _glossary, message = sync_account_glossary(auth_key, active_runtime_dictionary_path(), create_when_absent=True)
-        except OSError as error:
-            raise RuntimeError(f"계정의 용어집을 확인하지 못했습니다: {error}") from error
-        return message
-    path = glossary_path()
-    name = path.stem.removeprefix("glossary_")
-    entries = read_glossary(path)
-    if not entries:
-        raise RuntimeError(f"용어집 파일이 비어 있습니다: {path}")
-    try:
-        existing = list_glossaries(auth_key, GLOSSARY_NAME_PREFIX, "ZH", "KO")
-    except OSError as error:
-        raise RuntimeError(f"계정의 용어집을 확인하지 못했습니다: {error}") from error
-    if any(item.get("name") == name and item.get("ready") and item.get("entry_count") == len(entries) for item in existing):
-        return f"이미 등록되어 있습니다: {name} (용어 {len(entries):,}개)"
-    created = create_glossary(auth_key, name, "ZH", "KO", entries)
-    # Only after the new glossary exists, so a failed upload leaves the old one in use.
-    failed = 0
-    for item in existing:
-        try:
-            delete_glossary(auth_key, str(item["glossary_id"]))
-        except RuntimeError:
-            failed += 1
-    count = int(created.get("entry_count") or len(entries))
-    message = f"용어집 등록 완료: {name} (용어 {count:,}개)."
-    if failed:
-        message += f" 이전 용어집 {failed}개는 지우지 못했지만, 새 용어집이 사용됩니다."
-    return message
-
-
 class TranslatorGui:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -152,7 +98,6 @@ class TranslatorGui:
         self.window_by_label: dict[str, Window] = {}
         self.child: subprocess.Popen | None = None
         self.busy_update = False
-        self.busy_glossary = False
 
         self.api_key = tk.StringVar(value=self.settings.get("api_key", ""))
         self.show_api_key = tk.BooleanVar(value=False)
@@ -257,15 +202,6 @@ class TranslatorGui:
         ttk.Label(dictionary_text, textvariable=self.dictionary_status, style="Hint.TLabel").pack(anchor="w")
         self.update_button = ttk.Button(dictionary_row, text="업데이트 확인", command=self.update_dictionary)
         self.update_button.pack(side="right")
-
-        glossary_row = ttk.Frame(card)
-        glossary_row.pack(fill="x", pady=(0, 14))
-        glossary_text = ttk.Frame(glossary_row)
-        glossary_text.pack(side="left", fill="x", expand=True)
-        ttk.Label(glossary_text, text="DeepL 용어집", style="Field.TLabel").pack(anchor="w")
-        ttk.Label(glossary_text, text="사전에 없는 문구의 용어를 공식 표기로 맞춥니다 (한 번 등록하면 사전 업데이트 때 자동 갱신)", style="Hint.TLabel", wraplength=400).pack(anchor="w")
-        self.glossary_button = ttk.Button(glossary_row, text="용어집 등록", command=self.upload_glossary)
-        self.glossary_button.pack(side="right")
 
         ttk.Frame(card, style="Line.TFrame", height=1).pack(fill="x", pady=(0, 14))
         actions = ttk.Frame(card)
@@ -425,44 +361,6 @@ class TranslatorGui:
             state = "업데이트 완료" if changed else "최신 버전"
             self.status.set(f"{state}: {tag}")
             self.dictionary_status.set(f"현재 버전: {tag}")
-
-    def upload_glossary(self) -> None:
-        if self.busy_glossary:
-            return
-        auth_key = self.api_key.get().strip()
-        if not auth_key:
-            messagebox.showerror("API 키 없음", "DeepL API 키를 먼저 입력하세요.", parent=self.root)
-            return
-        if not messagebox.askokcancel(
-            "DeepL 용어집 등록",
-            "이 API 키의 DeepL 계정에 명일방주 용어집(중국어→한국어)을 등록합니다.\n"
-            f"이름이 {GLOSSARY_NAME_PREFIX}로 시작하는 이전 용어집은 새 용어집으로 바꿉니다.\n"
-            "이후 사전이 업데이트되면 번역 시작 시 용어집도 자동으로 새 버전으로 바뀝니다.\n"
-            "용어집 등록은 번역 사용량에 포함되지 않습니다.",
-            parent=self.root,
-        ):
-            return
-        self.busy_glossary = True
-        self.glossary_button.configure(state="disabled", text="등록 중...")
-        self.status.set("DeepL 계정에 용어집을 등록하고 있습니다.")
-        threading.Thread(target=self._glossary_worker, args=(auth_key,), daemon=True).start()
-
-    def _glossary_worker(self, auth_key: str) -> None:
-        try:
-            message = upload_glossary(auth_key)
-            self.root.after(0, lambda: self._glossary_done(message, None))
-        except Exception as error:
-            self.root.after(0, lambda text=str(error): self._glossary_done(None, text))
-
-    def _glossary_done(self, message: str | None, error: str | None) -> None:
-        self.busy_glossary = False
-        self.glossary_button.configure(state="normal", text="용어집 등록")
-        if error:
-            self.status.set(f"용어집 등록 실패: {error}")
-            return
-        if self.child is not None and self.child.poll() is None:
-            message += " 번역 중지 후 다시 시작하면 적용됩니다."
-        self.status.set(message)
 
     def close(self) -> None:
         self.stop_overlay()

@@ -46,7 +46,6 @@ android {
 val sharedAssets = layout.buildDirectory.dir("generated/sharedAssets")
 val copySharedAssets = tasks.register<Copy>("copySharedAssets") {
     from(rootDir.resolve("../data/runtime_dictionary.sqlite3"))
-    from(rootDir.resolve("../data/glossary_arknights_glossary_v3.csv"))
     from(rootDir.resolve("../font/NotoSansCJKkr-Medium.otf"))
     from(rootDir.resolve("../font/LICENSE.txt")) { rename { "font_license.txt" } }
     into(sharedAssets)

@@ -43,15 +43,6 @@ def icon_path() -> Path:
     return Path(__file__).resolve().parent / "icon" / "app.ico"
 
 
-def glossary_path() -> Path:
-    """DeepL glossary CSV (source, target, source language, target language) shipped with the app."""
-    base = Path(__file__).resolve().parent
-    name = "glossary_arknights_glossary_v3.csv"
-    # The release build bundles it under glossary; a source checkout keeps it in data.
-    bundled = base / "glossary" / name
-    return bundled if bundled.is_file() else base / "data" / name
-
-
 def overlay_log_path() -> Path:
     return _writable_file("overlay.log")
 

@@ -17,9 +17,6 @@ import java.net.URL
 class Translator(context: Context, private val dictionary: Dictionary, private val official: (String) -> String?) {
     private val cacheFile = File(context.filesDir, "deepl_translation_cache.json")
     private val cache: JSONObject = runCatching { JSONObject(cacheFile.readText()) }.getOrDefault(JSONObject())
-    private var glossaryId: String? = null
-    private var glossaryName = ""
-    private var glossaryChecked = false
     private val terms by lazy { dictionary.terms() }
     private val longestTerm by lazy { terms.keys.maxOfOrNull { it.length } ?: 0 }
 
@@ -29,7 +26,6 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
         val pending = ArrayList<Detection>()
         var dictionaryHits = 0
         var cacheHits = 0
-        var glossaryTried = false
         for (item in detections) {
             val text = normalizeText(item.text)
             item.translation = text
@@ -40,12 +36,7 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
                 dictionaryHits++
                 continue
             }
-            // Only text outside the dictionary needs DeepL, and the cache key depends on the glossary.
-            if (apiKey != null && !glossaryChecked && !glossaryTried) {
-                glossaryTried = true
-                lookUpGlossary(apiKey)
-            }
-            val cached = cache.optString(cacheKey(text, glossaryId != null), "")
+            val cached = cache.optString(cacheKey(text), "")
             if (cached.isNotEmpty()) {
                 item.translation = fixBracketedNames(text, cached, dictionary::exact)
                 cacheHits++
@@ -57,54 +48,24 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
         return Counts(dictionaryHits, cacheHits, if (apiKey == null) 0 else pending.size)
     }
 
-    /** A glossary's translations stay valid only for that glossary's content. */
-    private fun cacheKey(text: String, withGlossary: Boolean) = (if (withGlossary) "\u0001v3:$glossaryName:" else "\u0001v2:") + text
+    private fun cacheKey(text: String) = "\u0001v2:$text"
 
     /**
-     * The account glossary for this dictionary. An account with an app glossary gets the
-     * dictionary's version uploaded when it differs; a failed upload is not retried for this
-     * dictionary, and terms are protected with tags instead. A failed lookup is retried next time.
+     * Every dictionary term goes in a tag DeepL keeps as written. A DeepL account glossary is not
+     * used: it covers fewer terms, and with tags beside it DeepL left Chinese untranslated.
      */
-    private fun lookUpGlossary(apiKey: String) {
-        try {
-            val (found, message) = GlossaryUploader.sync(apiKey, dictionary.glossary(), createWhenAbsent = false)
-            glossaryId = found?.first
-            glossaryName = found?.second.orEmpty()
-            glossaryChecked = true
-            Log.i(TAG, "용어집: $message")
-        } catch (error: GlossaryUploader.UploadFailed) {
-            Log.w(TAG, "용어집 갱신 실패, 용어집 없이 번역: $error")
-            glossaryId = null
-            glossaryChecked = true
-        } catch (error: Exception) {
-            Log.w(TAG, "용어집 확인 실패: $error")
-        }
-    }
-
     private fun requestDeepL(pending: List<Detection>, apiKey: String) {
         val texts = pending.map { normalizeText(it.text) }
-        val withGlossary = glossaryId
-        val results = runCatching {
-            if (withGlossary == null) throw IOException("no glossary")
-            val body = requestBody(texts).put("glossary_id", withGlossary)
-            parse(call(apiKey, "/v2/translate", body), texts.size) to true
-        }.recoverCatching {
-            if (withGlossary != null) {
-                // A deleted glossary must not stop translation, so the next run looks it up again.
-                Log.w(TAG, "용어집 사용 실패, 없이 다시 시도: $it")
-                glossaryId = null
-                glossaryChecked = false
-            }
+        val translations = runCatching {
             val body = requestBody(texts.map(::protectTerms)).put("tag_handling", "xml").put("ignore_tags", JSONArray().put("x"))
-            parse(call(apiKey, "/v2/translate", body), texts.size).map(::restoreTerms) to false
+            parse(call(apiKey, "/v2/translate", body), texts.size).map(::restoreTerms)
         }.getOrElse {
             Log.w(TAG, "DeepL 번역 실패: $it")
             return
         }
-        val (translations, usedGlossary) = results
         pending.forEachIndexed { index, item ->
             item.translation = fixBracketedNames(texts[index], translations[index], dictionary::exact)
-            cache.put(cacheKey(texts[index], usedGlossary), translations[index])
+            cache.put(cacheKey(texts[index]), translations[index])
         }
         runCatching { cacheFile.writeText(cache.toString()) }.onFailure { Log.w(TAG, "캐시 저장 실패: $it") }
     }
@@ -141,7 +102,7 @@ class Translator(context: Context, private val dictionary: Dictionary, private v
         }
     }
 
-    /** DeepL XML with official Korean terms in ignored tags, for accounts without a glossary. */
+    /** DeepL XML with official Korean terms in ignored tags. */
     private fun protectTerms(text: String): String {
         val output = StringBuilder()
         var position = 0

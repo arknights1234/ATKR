@@ -9,7 +9,6 @@
 !app_paths.py
 !deepl_translate.py
 !dictionary_updater.py
-!glossary_sync.py
 !localization_text.py
 !net.py
 !onnx_ocr.py
@@ -24,7 +23,6 @@
 !font/LICENSE.txt
 !data/
 !data/runtime_dictionary.sqlite3
-!data/glossary_arknights_glossary_v3.csv
 !models/
 !models/det.onnx
 !models/rec.onnx

@@ -22,7 +22,6 @@ import numpy as np
 
 from app_paths import active_runtime_dictionary_path, runtime_dictionary_path, translation_cache_path
 from deepl_translate import prepare_connection, translate
-from glossary_sync import sync_account_glossary
 from localization_text import EDGE_SYMBOLS, OCR_NARROW_FORMS, PLACEHOLDER_RE, fill_numbers, fix_bracketed_names, fold_text, loose_key, normalize_text
 from net import https_context
 from window_finder import (
@@ -97,7 +96,6 @@ ROOM_MARGIN = 6
 QUOTE_PAIRS = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ("《", "》"), ("（", "）"), ("(", ")"))
 # Bump when request handling changes, so older machine translations are not reused.
 CACHE_KEY_PREFIX = "\x01v2:"
-GLOSSARY_CACHE_KEY_PREFIX = "\x01v3:"
 DEEPL_CONTEXT = (
     "명일방주(Arknights) 모바일 게임의 UI 문구와 대사. "
     "作战은 작전, 干员은 오퍼레이터, 代理指挥는 대리 지휘."
@@ -220,9 +218,6 @@ def load_translation_cache() -> dict[str, str]:
 
 
 TRANSLATION_CACHE = load_translation_cache()
-# (API key, active dictionary) -> (glossary id, name), or None to protect terms with tags instead.
-GLOSSARY_IDS: dict[tuple[str, str], tuple[str, str] | None] = {}
-GLOSSARY_SYNC_LOCK = threading.Lock()
 
 
 RUNTIME_LOOKUP_LOCAL = threading.local()
@@ -500,42 +495,6 @@ def client_rect_on_screen(hwnd: wintypes.HWND) -> tuple[int, int, int, int] | No
     return origin.x, origin.y, client.right - client.left, client.bottom - client.top
 
 
-def account_glossary(auth_key: str, wait: bool = True) -> tuple[str, str] | None:
-    """(glossary id, name) for the active dictionary, checked once per dictionary.
-
-    An account with an app glossary gets the dictionary's version uploaded when it differs.
-    With wait=False a check already running elsewhere is not waited for; that translation
-    protects terms with tags instead. A failed lookup is retried on the next translation; a
-    failed upload is not retried until the dictionary changes or the overlay restarts.
-    """
-    runtime_path = active_runtime_dictionary_path()
-    key = (auth_key, str(runtime_path))
-    if key in GLOSSARY_IDS:
-        return GLOSSARY_IDS[key]
-    if not GLOSSARY_SYNC_LOCK.acquire(blocking=wait):
-        return None
-    try:
-        if key not in GLOSSARY_IDS:
-            try:
-                glossary, message = sync_account_glossary(auth_key, runtime_path, create_when_absent=False)
-                print(f"DeepL 용어집: {message}", flush=True)
-            except (OSError, ValueError) as error:
-                print(f"DeepL 용어집 확인 실패: {error}", flush=True)
-                return None
-            except RuntimeError as error:
-                print(f"DeepL 용어집 갱신 실패, 용어집 없이 번역합니다: {error}", flush=True)
-                glossary = None
-            GLOSSARY_IDS[key] = glossary
-        return GLOSSARY_IDS[key]
-    finally:
-        GLOSSARY_SYNC_LOCK.release()
-
-
-def forget_account_glossary(auth_key: str) -> None:
-    for key in [key for key in GLOSSARY_IDS if key[0] == auth_key]:
-        GLOSSARY_IDS.pop(key, None)
-
-
 def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None) -> tuple[Image.Image, list[dict]]:
     captured = time.perf_counter()
     auth_key = (auth_key or os.environ.get("DEEPL_AUTH_KEY", "")).strip()
@@ -564,9 +523,6 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
     request_texts: list[str] = []
     request_cache_keys: list[str] = []
     dictionary_hits = cache_hits = protected_term_count = 0
-    glossary_id = None
-    glossary_name = ""
-    glossary_checked = False
     for index, detection in enumerate(detections):
         source_text = detection["text"]
         detection["translation"] = source_text
@@ -578,19 +534,15 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
             detection["translation_source"] = "dictionary"
             dictionary_hits += 1
             continue
-        if auth_key and not glossary_checked:
-            glossary = account_glossary(auth_key, wait=False)
-            glossary_id, glossary_name = glossary if glossary else (None, "")
-            glossary_checked = True
-        # A glossary's translations stay valid only for that glossary's content.
-        cache_key = (f"{GLOSSARY_CACHE_KEY_PREFIX}{glossary_name}:" if glossary_id else CACHE_KEY_PREFIX) + source_text
+        cache_key = CACHE_KEY_PREFIX + source_text
         if cache_key in TRANSLATION_CACHE:
             detection["translation"] = fix_bracketed_names(source_text, TRANSLATION_CACHE[cache_key], runtime_dictionary_lookup)
             detection["translation_source"] = "cache"
             cache_hits += 1
             continue
-        # Protecting terms in tags alongside a glossary left Chinese untranslated around the tags.
-        protected_text, protected = (source_text, 0) if glossary_id else protect_official_terms(source_text)
+        # Every dictionary term goes in a tag DeepL keeps as written. A DeepL account glossary is not
+        # used: it covers fewer terms, and with tags beside it DeepL left Chinese untranslated.
+        protected_text, protected = protect_official_terms(source_text)
         translate_indexes.append(index)
         request_texts.append(protected_text)
         request_cache_keys.append(cache_key)
@@ -600,32 +552,16 @@ def make_translation_job(captured_image: np.ndarray, auth_key: str | None = None
         try:
             if not auth_key:
                 raise RuntimeError("DeepL API 키가 없어 사전에 없는 문구는 원문으로 둡니다.")
-            translations = None
-            if glossary_id:
-                try:
-                    translations = translate(
-                        request_texts, auth_key, "ZH", "KO", context=DEEPL_CONTEXT, glossary_id=glossary_id,
-                    )
-                except RuntimeError as error:
-                    print(f"DeepL 용어집 사용 실패, 용어집 없이 다시 시도합니다: {error}", flush=True)
-                    forget_account_glossary(auth_key)
-                    glossary_id = None
-                    texts = [str(detections[index]["text"]) for index in translate_indexes]
-                    request_texts = [protect_official_terms(text)[0] for text in texts]
-                    request_cache_keys = [CACHE_KEY_PREFIX + text for text in texts]
-            if translations is None:
-                translations = translate(
-                    request_texts, auth_key, "ZH", "KO",
-                    context=DEEPL_CONTEXT, tag_handling="xml", ignore_tags=["x"],
-                )
+            translations = translate(
+                request_texts, auth_key, "ZH", "KO",
+                context=DEEPL_CONTEXT, tag_handling="xml", ignore_tags=["x"],
+            )
         except RuntimeError as error:
             # Official dictionary results are still worth showing.
             print(f"DeepL 번역 실패: {error}", flush=True)
             translations = []
         for index, result, cache_key in zip(translate_indexes, translations, request_cache_keys):
-            translated_text = result.get("text", detections[index]["text"])
-            if not glossary_id:
-                translated_text = restore_official_terms(translated_text)
+            translated_text = restore_official_terms(result.get("text", detections[index]["text"]))
             detections[index]["translation"] = fix_bracketed_names(str(detections[index]["text"]), translated_text, runtime_dictionary_lookup)
             detections[index]["translation_source"] = "deepl"
             TRANSLATION_CACHE[cache_key] = translated_text
@@ -1426,15 +1362,8 @@ class ScreenTranslator:
             print(f"OCR 미리 준비 실패: {error}", flush=True)
 
     def _prepare_deepl(self) -> None:
-        """Spare the first DeepL request its setup. A failed lookup is retried when one runs.
-
-        Bringing the account glossary up to date can take a while, so it runs on its own thread
-        and translations made meanwhile protect terms with tags.
-        """
+        """Spare the first DeepL request its setup."""
         https_context()
-        auth_key = os.environ.get("DEEPL_AUTH_KEY", "").strip()
-        if auth_key:
-            threading.Thread(target=account_glossary, args=(auth_key,), daemon=True).start()
 
     def _translation_worker_loop(self) -> None:
         self._prepare_ocr()
